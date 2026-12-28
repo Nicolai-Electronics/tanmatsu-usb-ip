@@ -8,28 +8,97 @@ jobs:
       matrix:
         device:
           [
-            "tanmatsu",
-            "kami",
-            "mch2022",
-            "hackerhotel-2024",
-            "esp32-p4-function-ev-board",
+            "tanmatsu"
           ]
+    env:
+      DIST: dist/${{ matrix.device }}
     steps:
       - run: sudo apt-get install git wget flex bison gperf python3 python3-pip python3-venv cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
       - name: Check out repository
         uses: actions/checkout@v4
       - run: make prepare
       - run: make build DEVICE=${{ matrix.device }} FAT=1
-      - run: mv build/${{ matrix.device }}/bootloader/*.bin build/${{ matrix.device }}/
-      - run: mv build/${{ matrix.device }}/bootloader/*.elf build/${{ matrix.device }}/
-      - run: mv build/${{ matrix.device }}/partition_table/*.bin build/${{ matrix.device }}/
+
+      # Package, one flat folder: metadata/ (metadata.json, icons), the app, the app's LICENSE (license_file
+      # in metadata.json), the README, and the licenses of the components in application.bin in LICENSES/
+      # with an index
+      - name: Collect the files to distribute
+        run: |
+          mkdir -p "$DIST/LICENSES"
+          cp metadata/* "$DIST/"
+          cp build/${{ matrix.device }}/application.bin "$DIST/"
+          cp README.md LICENSE "$DIST/"
+
+          INDEX="$DIST/LICENSES/README.md"
+          cat > "$INDEX" <<EOF
+          # Third-party licenses
+
+          Licenses of the components in application.bin. The app itself is under the MIT License (../LICENSE).
+          Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA
+
+          | File | Applies to |
+          |---|---|
+          EOF
+          lic() { cp "$1" "$DIST/LICENSES/$2"; echo "| \`$2\` | $3 |" >> "$INDEX"; }
+          # Every ESP-IDF component with its own license file. Of the components without one, Nicolai
+          # Electronics' are MIT (their idf_component.yml says so) under the same terms as the app's LICENSE,
+          # and Espressif's that declare Apache-2.0 get the Apache License 2.0 text that ESP-IDF ships
+          # (make prepare checks ESP-IDF out in esp-idf/).
+          NE=""
+          for d in managed_components/*/; do
+            c=$(basename "$d")
+            f=$(find "$d" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' \) | sort | head -n 1)
+            if [ -n "$f" ]; then
+              lic "$f" "$c.txt" "ESP-IDF component $c"
+            elif [[ $c == nicolaielectronics__* ]] && grep -qx 'license: *MIT' "$d/idf_component.yml"; then
+              NE="$NE${NE:+, }$c"
+            elif [[ $c == espressif__* ]] && grep -qx 'license: *Apache-2.0' "$d/idf_component.yml"; then
+              if ! grep -q 'Apache License' esp-idf/LICENSE; then
+                echo "::error::esp-idf/LICENSE is not the Apache License 2.0 text needed for the component $c"
+                exit 1
+              fi
+              lic esp-idf/LICENSE "$c.txt" "ESP-IDF component $c (Apache-2.0 per its idf_component.yml, text from ESP-IDF)"
+            else
+              echo "::error::The component $c has no license file, so its license cannot be distributed"
+              exit 1
+            fi
+          done
+          if [ -n "$NE" ]; then
+            lic LICENSE MIT-Nicolai-Electronics.txt "ESP-IDF components $NE (MIT)"
+          fi
+          find "$DIST" -type f | sort
+      # Devices update the app when its version changes: a release tag vX.Y.Z sets the version to X.Y.Z
+      - name: Take the version in metadata.json from the release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 -I - "$DIST/metadata.json" "${GITHUB_REF_NAME#v}" <<'EOF'
+          import json, sys
+          path, version = sys.argv[1], sys.argv[2]
+          with open(path) as f:
+              meta = json.load(f)
+          meta["version"] = version
+          with open(path, "w") as f:
+              json.dump(meta, f, indent=2)
+              f.write("\n")
+          print("version", version)
+          EOF
+      - name: Check that every file named in metadata.json is in the package
+        run: |
+          python3 -I - "$DIST" <<'EOF'
+          import json, os, sys
+          dist = sys.argv[1]
+          meta = json.load(open(os.path.join(dist, "metadata.json")))
+          names = list(meta["icon"].values()) + [meta["license_file"]]
+          for app in meta["application"]:
+              names.append(app["executable"])
+              names += [a["source_file"] for a in app["assets"]]
+          missing = [n for n in names if not os.path.isfile(os.path.join(dist, n))]
+          print("\n".join("missing: " + n for n in missing) or "all %d files present" % len(names))
+          sys.exit(1 if missing else 0)
+          EOF
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.device }}
-          path: |
-            build/${{ matrix.device }}/*.bin
-            build/${{ matrix.device }}/${{ matrix.device }}-launcher.elf
-            build/${{ matrix.device }}/bootloader.bin
-            build/${{ matrix.device }}/bootloader.elf
-            build/${{ matrix.device }}/partition-table.bin
+          path: ${{ env.DIST }}/
+          if-no-files-found: error

@@ -1,21 +1,74 @@
-# Tanmatsu template app project
+# Tanmatsu USB/IP server
 
-This template project shows how to build an app for Tanmatsu using the [PAX graphics](https://github.com/robotman2412/pax-graphics/tree/release/1.1.1/docs) library.
+A [Tanmatsu](https://docs.tanmatsu.cloud) app that shares the USB device plugged into the Tanmatsu's USB-A port
+with a Linux computer over WiFi. It speaks USB/IP, the protocol of the Linux `usbip` tools and the `vhci-hcd`
+driver, so the device shows up on the computer as if it were plugged in there, and the computer's own drivers
+use it.
 
-For more information visit the [documentation website](https://docs.tanmatsu.cloud).
+* USB/IP v1.1.1 server on TCP port 3240; the device is offered as bus ID `1-1`
+* Low, full and high speed devices on the ESP32-P4's USB high-speed host port
+* Control, bulk and interrupt transfers; isochronous IN (webcams, microphones) through a read-ahead buffer
+* The screen shows the Tanmatsu's IP address and the port
 
-## Disabling Bluetooth (BLE)
+## Using it
 
-This template brings up the NimBLE Bluetooth LE host automatically in `main/main.c` (right after the WiFi/radio link is started), so that the app is ready for you to add your own GAP/GATT services and start advertising. If your app does not use BLE, you can remove it to save flash space and RAM:
+1. Connect the Tanmatsu to your WiFi network in the launcher, then start the app. The screen shows its IP address.
+2. Plug a USB device into the USB-A port.
+3. On the Linux computer, with the usbip tools installed (the `usbip` package on Debian and Arch Linux,
+   `linux-tools-generic` on Ubuntu):
 
-1. Remove the `#if CONFIG_BT_NIMBLE_ENABLED ... #endif` block of BLE includes near the top of `main/main.c`, the `ble_host_task`/`ble_on_reset`/`ble_on_sync`/`ble_init` functions, and the `#if CONFIG_BT_NIMBLE_ENABLED ... #endif` block in `app_main()` that calls `ble_init()`.
-2. Remove `bt` from `PRIV_REQUIRES` in `main/CMakeLists.txt`.
-3. Disable Bluetooth in menuconfig (`make menuconfig DEVICE=<your device>` or `idf.py menuconfig`): turn off `Component config -> Bluetooth -> Bluetooth`, which disables NimBLE as well. Note that this will only update your local "sdkconfig_tanmatsu" file which is ignored by GIT. Be sure to edit sdkconfigs/tanmatsu too to make the change last after doing a new GIT clone or "make fullclean".
+```sh
+sudo modprobe vhci-hcd                    # the virtual USB host controller
+usbip list -r <ip>                        # shows the device on the Tanmatsu
+sudo usbip attach -r <ip> -b 1-1          # the device now appears in lsusb
+sudo usbip port                           # attached devices and their port numbers
+sudo usbip detach -p <port>               # give the device back
+```
 
-Note: do not simply remove the `ble_init()` call while leaving `CONFIG_BT_NIMBLE_ENABLED` on in sdkconfig — on targets where BT is provided by a co-processor over esp-hosted (e.g. Tanmatsu's ESP32-P4), the companion chip can still send BT HCI traffic up the shared link as soon as the WiFi/hosted link comes up. If NimBLE's host was never started, its receive buffers don't exist yet and the firmware will crash (`Load access fault` in `os_memblock_get`/`try_alloc_evt`) the first time such traffic arrives. Either keep `ble_init()` in place, or disable Bluetooth entirely as described above.
+`tools/test_usbip.sh <ip>` runs the list and attach steps and shows the new device. F1 goes back to the launcher.
+
+**Limits.** One device, and one computer at a time: a second `usbip attach` is refused as busy until the first one
+detaches. Isochronous OUT (USB speakers, for example) is not supported. Everything goes over WiFi, so speed and
+latency are those of the WiFi link: USB storage reaches about 1–2 MB/s, a webcam streaming 1080p MJPEG about 5–9
+frames per second. Unplugging the device ends the session; plug it in again and attach again.
+
+**Security.** USB/IP has no authentication and no encryption. Anyone on the same network can attach the device
+while the app runs, and all USB traffic crosses the network in the clear. Use it on a network you trust.
+
+## Building
+
+The app uses ESP-IDF v6.0.2. The Makefile takes it from `~/.espressif/v6.0.2` (as the Espressif installer puts
+it) or from `esp-idf/` in the project directory, which `make prepare` creates.
+
+```sh
+make build        # build for the Tanmatsu
+make flash        # build and flash over USB (/dev/ttyACM0, or PORT=...)
+make monitor      # serial monitor
+```
+
+`make format` formats the sources with clang-format. Settings changed with `make menuconfig` only end up in the
+local `sdkconfig_tanmatsu`, which is ignored by git; copy lasting changes to `sdkconfigs/tanmatsu`.
+
+## Releasing
+
+Every push builds the launcher package: `metadata/` (`metadata.json` and the icons), `application.bin`, the
+README, `LICENSE` and the licenses of the components in `LICENSES/`. Pushing a tag `vX.Y.Z` and making a release
+for it sets the version in the packaged `metadata.json` to X.Y.Z, adds `tanmatsu.zip` to the release and opens
+(or updates) a pull request on [the app repository](https://github.com/Nicolai-Electronics/app-repository) that
+puts the package in `nl.nicolaielectronics.usbip/`. This needs the repository secret `APP_REPOSITORY_TOKEN`: a
+token that may push branches to the app repository and open pull requests there.
+
+## Development
+
+The server is `main/usbip_server.c`; `main/usbhs.c` runs the USB host stack on the high-speed port only (the
+full-speed port carries the USB serial console). The tools in `tools/` test it from a PC:
+
+* `tools/test_handshake.py <ip>` and `tools/test_pending_abort.py <ip>` speak the USB/IP protocol directly over
+  TCP, so they need neither root nor `vhci-hcd`
+* `tools/mon.py` shows the log of the USB serial console (`-r` resets the board first)
+* `tools/speedtest.py <ip>` measures WiFi throughput against the test server the app runs on TCP port 5001
 
 ## License
 
-The contents of this repository may be considered in the public domain or [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0) licensed at your disposal.
-
-At Nicolai Electronics we love open source so we recommend licensing your work based on this template under terms of the [MIT license](https://opensource.org/license/mit). The MIT license allows others to build upon your work without restrictions while also making sure you retain your attribution.
+Copyright 2027 Nicolai Electronics. This repository is licensed under the terms of the [MIT license](LICENSE).
+The ESP-IDF components that the component manager downloads into `managed_components` keep their own licenses.

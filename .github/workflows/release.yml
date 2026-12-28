@@ -8,8 +8,14 @@ on:
     types:
       - completed
 
+env:
+  # The app store repository, and the app's folder (slug) in it
+  APP_REPO: Nicolai-Electronics/app-repository
+  APP_SLUG: nl.nicolaielectronics.usbip
+
 jobs:
   on-success:
+    if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -21,16 +27,76 @@ jobs:
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+          path: artifacts
+      # One zip per device: metadata.json, the icons, application.bin and the licenses
       - name: Zip all artifacts
+        working-directory: artifacts
         run: for i in *; do [ -d "$i" ] && zip -r "$i.zip" "$i"; done
       - name: Display artifact files
-        run: ls
+        run: ls -R artifacts
       - name: Add artifacts to release
         run: |
-          gh release upload ${{ github.event.workflow_run.head_branch }} tanmatsu.zip
-          gh release upload ${{ github.event.workflow_run.head_branch }} kami.zip
-          gh release upload ${{ github.event.workflow_run.head_branch }} mch2022.zip
-          gh release upload ${{ github.event.workflow_run.head_branch }} hackerhotel-2024.zip
-          gh release upload ${{ github.event.workflow_run.head_branch }} esp32-p4-function-ev-board.zip
+          gh release upload ${{ github.event.workflow_run.head_branch }} artifacts/*.zip
         env:
           GH_TOKEN: ${{ github.token }}
+
+      # Publish to the app store: a pull request on APP_REPO that puts the contents of tanmatsu.zip in
+      # the folder APP_SLUG. Needs the secret APP_REPOSITORY_TOKEN: a token that may push branches to
+      # APP_REPO and open pull requests there (fine-grained: Contents and Pull requests, read and write).
+      - name: Check the token for the app repository
+        env:
+          TOKEN: ${{ secrets.APP_REPOSITORY_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::The secret APP_REPOSITORY_TOKEN is not set, so no pull request can be opened on $APP_REPO"
+            exit 1
+          fi
+      - name: Check out the app repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          token: ${{ secrets.APP_REPOSITORY_TOKEN }}
+          path: app-repository
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: ${{ env.APP_SLUG }}
+      - name: Open or update the pull request on the app repository
+        working-directory: app-repository
+        env:
+          GH_TOKEN: ${{ secrets.APP_REPOSITORY_TOKEN }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          BRANCH="update-$APP_SLUG"
+          BASE=$(git rev-parse --abbrev-ref HEAD)
+
+          # Replace the app's folder with the contents of the release zip
+          unzip -q ../artifacts/tanmatsu.zip -d ../unpacked
+          rm -rf "$APP_SLUG"
+          mkdir "$APP_SLUG"
+          cp -r ../unpacked/tanmatsu/. "$APP_SLUG/"
+          git add -A "$APP_SLUG"
+          if git diff --cached --quiet; then
+            echo "$APP_SLUG in $APP_REPO already matches $TAG, no pull request needed"
+            exit 0
+          fi
+          git diff --cached --stat
+
+          # One branch for the app: a newer release replaces the open pull request's contents
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Update $APP_SLUG to $TAG" -m "Release: $RELEASE_URL"
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+
+          TITLE="Update $APP_SLUG to $TAG"
+          BODY="Updates \`$APP_SLUG\` to [$TAG]($RELEASE_URL) of ${{ github.repository }}, with the contents of its \`tanmatsu.zip\`.
+
+          Opened by the release workflow of ${{ github.repository }}."
+          PR=$(gh pr list --repo "$APP_REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$PR" ]; then
+            gh pr edit "$PR" --repo "$APP_REPO" --title "$TITLE" --body "$BODY"
+            echo "Updated pull request #$PR"
+          else
+            gh pr create --repo "$APP_REPO" --base "$BASE" --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          fi
